@@ -143,12 +143,20 @@ export function LiveTimingBoard() {
           <p className="mt-1 font-mono text-xs uppercase tracking-widest text-white/45">
             {[session?.name, session?.type].filter(Boolean).join(" · ") || "Waiting for a session"}
           </p>
-          <Link
-            href="/live/laps"
-            className="mt-2 inline-block font-mono text-[11px] uppercase tracking-widest text-white/50 hover:text-white"
-          >
-            Completed laps
-          </Link>
+          <span className="mt-2 flex gap-4">
+            <Link
+              href="/follow"
+              className="font-mono text-[11px] uppercase tracking-widest text-white hover:text-white/80"
+            >
+              Phone view
+            </Link>
+            <Link
+              href="/live/laps"
+              className="font-mono text-[11px] uppercase tracking-widest text-white/50 hover:text-white"
+            >
+              Completed laps
+            </Link>
+          </span>
         </div>
 
         <div className="flex flex-wrap gap-2">
