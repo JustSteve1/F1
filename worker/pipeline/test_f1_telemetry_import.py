@@ -91,6 +91,50 @@ class LiveSkipTests(unittest.TestCase):
         self.assertEqual(set(found), {(2026, "R")})
 
 
+class _LoadJob:
+    def result(self, timeout=None):
+        return None
+
+
+class _LoadClient:
+    def __init__(self):
+        from google.cloud import bigquery
+
+        self.loads: list[tuple[int, str]] = []
+        self.schema = [bigquery.SchemaField("session_key", "INTEGER")]
+
+    def get_table(self, table_ref: str):
+        table = MagicMock()
+        table.schema = self.schema
+        return table
+
+    def load_table_from_json(self, rows, table_ref, job_config=None):
+        self.loads.append((len(rows), table_ref))
+        return _LoadJob()
+
+    def insert_rows_json(self, table_ref, rows):
+        raise AssertionError("streaming inserts must not be used")
+
+
+class LoadJobTests(unittest.TestCase):
+    def test_rows_are_appended_with_load_jobs(self) -> None:
+        client = _LoadClient()
+        uploaded = pipe.upload_in_batches(
+            client,
+            "project.dataset.telemetry",
+            [{"n": 1}, {"n": 2}, {"n": 3}],
+            batch_size=2,
+            label="telemetry points",
+        )
+        self.assertEqual(uploaded, 3)
+        self.assertEqual(client.loads, [(2, "project.dataset.telemetry"), (1, "project.dataset.telemetry")])
+
+    def test_empty_upload_does_not_start_a_job(self) -> None:
+        client = _LoadClient()
+        self.assertEqual(pipe.upload_in_batches(client, "project.dataset.laps", []), 0)
+        self.assertEqual(client.loads, [])
+
+
 class BearerTests(unittest.TestCase):
     def test_missing_bearer_fails_once(self) -> None:
         with patch.object(pipe, "ensure_fastf1_auth", return_value="missing"):
