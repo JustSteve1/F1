@@ -90,17 +90,29 @@ def safe_str(val):
     return str(val)
 
 
-def upload_in_batches(client, table_ref, rows, batch_size=1000, label="rows"):
+def upload_in_batches(client, table_ref, rows, batch_size=200_000, label="rows"):
+    """Append rows with BigQuery load jobs.
+
+    Streaming inserts stall on race-length telemetry. A load job writes the
+    same JSON rows and waits for the job to finish before the next chunk.
+    """
+    if not rows:
+        return 0
+    table = client.get_table(table_ref)
     total = len(rows)
     uploaded = 0
     for i in range(0, total, batch_size):
         batch = rows[i : i + batch_size]
-        errors = client.insert_rows_json(table_ref, batch)
-        if errors:
-            print(f"  ⚠  Batch {i//batch_size + 1} errors: {errors[:2]}")
+        job_config = bigquery.LoadJobConfig(
+            write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+            schema=table.schema,
+            source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
+            ignore_unknown_values=True,
+        )
+        job = client.load_table_from_json(batch, table_ref, job_config=job_config)
+        job.result(timeout=900)
         uploaded += len(batch)
-        if total > batch_size and uploaded % 10_000 == 0:
-            print(f"  {uploaded:,} / {total:,} {label} uploaded…")
+        print(f"  {uploaded:,} / {total:,} {label} uploaded…", flush=True)
     return uploaded
 
 
@@ -508,11 +520,13 @@ def upload_sessions_and_laps(client, loaded_sessions, laps_df, race):
             "imported_at": now,
         })
 
-    errors = client.insert_rows_json(f"{PROJECT}.{DATASET}.sessions", sessions_rows)
-    if errors:
-        print(f"  ⚠  Session upload errors: {errors[:2]}")
-    else:
-        print(f"  ✅  {len(sessions_rows)} session(s) uploaded")
+    uploaded_sessions = upload_in_batches(
+        client,
+        f"{PROJECT}.{DATASET}.sessions",
+        sessions_rows,
+        label="sessions",
+    )
+    print(f"  ✅  {uploaded_sessions} session(s) uploaded")
 
     # Laps — full schema (Cell 7 style)
     laps_full = []
