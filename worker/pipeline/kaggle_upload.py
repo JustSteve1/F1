@@ -135,6 +135,48 @@ def fetch_existing_card_metadata(api: KaggleApi, handle: str) -> dict:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def download_current_kaggle_csv(api: KaggleApi) -> str | None:
+    """Download the current all_laps.csv and return its path."""
+    print("  Downloading current Kaggle dataset…")
+    tmp_dir = tempfile.mkdtemp(prefix="kaggle_dl_")
+    last_error: Exception | None = None
+    for ref in dataset_handle_candidates():
+        try:
+            api.dataset_download_file(ref, KAGGLE_CSV_NAME, path=tmp_dir, force=True, quiet=False)
+            found = next(Path(tmp_dir).glob("*.csv"), None)
+            if found is None:
+                # Some clients leave the file zipped.
+                zipped = next(Path(tmp_dir).glob("*.zip"), None)
+                if zipped is not None:
+                    shutil.unpack_archive(zipped, tmp_dir)
+                    found = next(Path(tmp_dir).glob("*.csv"), None)
+            if found is None:
+                raise FileNotFoundError(f"{KAGGLE_CSV_NAME} was not downloaded from {ref}")
+            print(f"  Downloaded {found.name} from {ref}")
+            return str(found)
+        except Exception as exc:  # noqa: BLE001 — try the legacy slug
+            last_error = exc
+            print(f"  Download failed for {ref} ({exc})")
+    if last_error is not None:
+        print(f"  No existing Kaggle CSV found ({last_error})")
+    return None
+
+
+def _prepared_matches_published(prepared: Path, published: str) -> bool:
+    """Compare lap keys and telemetry without loading both files into pandas."""
+    _csv_ready()
+
+    def signature(path: Path) -> list[tuple]:
+        rows = []
+        with path.open(encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                rows.append((kaggle_merge.lap_key(row), _telemetry_text(row.get("telemetry"))))
+        rows.sort()
+        return rows
+
+    return signature(prepared) == signature(Path(published))
+
+
 def download_current_kaggle_data(api: KaggleApi) -> pd.DataFrame:
     """Download the latest Kaggle version and return all laps CSVs (new + legacy names)."""
     print("  Downloading current Kaggle dataset…")
@@ -780,6 +822,33 @@ def apply_kaggle_metadata(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def upload_prepared_version(directory: str | Path, row_count: int, race_count: int, api: KaggleApi) -> None:
+    """Publish an already written version folder."""
+    require_existing_dataset_id()
+    today = datetime.now().strftime("%-d %B %Y")
+    handle = resolve_dataset_handle(api)
+    size_mb = os.path.getsize(os.path.join(directory, KAGGLE_CSV_NAME)) / 1024 / 1024
+    print(
+        f"  Saved: {KAGGLE_CSV_NAME} ({size_mb:.1f} MB, {row_count:,} rows) "
+        f"and {race_count} race file(s)"
+    )
+    notes = f"Auto-update: {row_count:,} laps as of {today} ({race_count} race files)"
+    print(f"  Uploading → kaggle.com/datasets/{kaggle_dataset()} (handle {handle})…")
+    api.dataset_create_version(str(directory), notes, quiet=False, convert_to_csv=False)
+    print("  Updating dataset settings (license, tags, provenance)…")
+    try:
+        api.dataset_metadata_update(handle, str(directory))
+    except SystemExit:
+        print("  Named license was rejected; retrying standard license names…")
+        race_files = sorted(
+            path.name
+            for path in Path(directory).glob("*.csv")
+            if path.name != KAGGLE_CSV_NAME
+        )
+        apply_kaggle_metadata(api, handle, race_files=race_files)
+    print(f"  ✅  Uploaded {KAGGLE_CSV_NAME} with usability metadata")
+
+
 def upload_to_kaggle(combined_df: pd.DataFrame, api: KaggleApi | None = None):
     """Save all_laps.csv and publish a version plus usability metadata."""
     require_existing_dataset_id()
@@ -868,27 +937,33 @@ def run_kaggle_upload(
     bq = bigquery.Client(project=PROJECT)
 
     print("── Step 1: Download existing Kaggle data…")
-    existing_df = download_current_kaggle_data(api)
+    existing_csv = download_current_kaggle_csv(api)
 
-    print("\n── Step 2: Fetch laps from BigQuery…")
-    view_df = fetch_bq_laps(bq)
-    if view_df.empty:
-        view_df = fetch_ready_kaggle_laps(bq)
-    if view_df.empty and existing_df.empty:
-        print("  No laps in BigQuery. Nothing to upload.")
-        return
-
-    print("\n── Step 3: Merge with the current Kaggle file…")
-    combined = combine_kaggle_export(existing_df, view_df)
-    if export_unchanged(existing_df, combined) and not republish:
-        print("  Nothing new to upload. Kaggle dataset is already up to date.")
-        return
-    if export_unchanged(existing_df, combined) and republish:
-        print("  Republish requested — re-uploading current laps with metadata.")
-
-    print(f"  ✅  Total rows for upload: {len(combined):,}")
-    print("\n── Step 6: Upload to Kaggle…")
-    upload_to_kaggle(combined, api=api)
+    print("\n── Step 2: Stream laps from BigQuery and write the version…")
+    handle = resolve_dataset_handle(api)
+    existing_card = fetch_existing_card_metadata(api, handle)
+    tmp_dir = tempfile.mkdtemp(prefix="kaggle_upload_")
+    try:
+        stats = write_streamed_kaggle_version(
+            iter_export_rows(bq),
+            tmp_dir,
+            existing_card=existing_card,
+            live_handle=handle,
+            existing_csv=existing_csv,
+        )
+        if stats["rows"] == 0:
+            print("  No laps in BigQuery. Nothing to upload.")
+            return
+        print(streamed_quality_report(stats))
+        if not republish and existing_csv and _prepared_matches_published(Path(tmp_dir) / KAGGLE_CSV_NAME, existing_csv):
+            print("  Nothing new to upload. Kaggle dataset is already up to date.")
+            return
+        print("\n── Step 6: Upload to Kaggle…")
+        upload_prepared_version(tmp_dir, stats["rows"], len(stats["race_files"]), api)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if existing_csv:
+            Path(existing_csv).unlink(missing_ok=True)
     print("\n✅  Kaggle upload complete.\n")
 
 
