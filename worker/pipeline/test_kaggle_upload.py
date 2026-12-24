@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -59,7 +60,7 @@ class MetadataBuilderTests(unittest.TestCase):
         self.assertIn("FastF1", built["userSpecifiedSources"])
         self.assertIn("not an official", built["userSpecifiedSources"].lower())
         self.assertEqual(built["title"], "Keep this title")
-        self.assertEqual(built["description"], "# Live card")
+        self.assertEqual(built["description"], meta.KAGGLE_DESCRIPTION_DEFAULT)
         resource = built["resources"][0]
         self.assertEqual(resource["path"], "all_laps.csv")
         self.assertIn("2 Hz", resource["description"])
@@ -95,6 +96,7 @@ class UploadToKaggleTests(unittest.TestCase):
             captured["header"] = Path(folder, "all_laps.csv").read_text(encoding="utf-8").splitlines()[0]
             captured["mexico"] = pd.read_csv(Path(folder) / "2026_mexico_city_grand_prix.csv")
             captured["paulo"] = pd.read_csv(Path(folder) / "2026_sao_paulo_grand_prix.csv")
+            captured["readme"] = Path(folder, "README.md").read_text(encoding="utf-8")
 
         api = MagicMock()
         api.dataset_create_version.side_effect = create_version
@@ -130,6 +132,8 @@ class UploadToKaggleTests(unittest.TestCase):
                 "all_laps.csv",
                 "2026_mexico_city_grand_prix.csv",
                 "2026_sao_paulo_grand_prix.csv",
+                "README.md",
+                "dataset-cover-image.png",
                 "dataset-metadata.json",
             },
         )
@@ -145,6 +149,7 @@ class UploadToKaggleTests(unittest.TestCase):
                 "all_laps.csv",
                 "2026_mexico_city_grand_prix.csv",
                 "2026_sao_paulo_grand_prix.csv",
+                "README.md",
             ],
         )
         self.assertEqual(captured["header"].split(","), COLUMN_ORDER)
@@ -154,7 +159,8 @@ class UploadToKaggleTests(unittest.TestCase):
             [field["name"] for field in captured["meta"]["resources"][0]["schema"]["fields"]],
             COLUMN_ORDER,
         )
-        self.assertEqual(captured["meta"]["description"], "# Live card")
+        self.assertEqual(captured["meta"]["description"], meta.KAGGLE_DESCRIPTION_DEFAULT)
+        self.assertTrue(captured["readme"].startswith("# Formula One"))
         self.assertTrue(captured["notes"].startswith("Auto-update: 2 laps as of "))
         self.assertEqual(
             captured["update"],
@@ -162,6 +168,40 @@ class UploadToKaggleTests(unittest.TestCase):
         )
         api.dataset_create_version.assert_called_once()
         api.dataset_metadata_update.assert_called_once()
+
+    def test_streamed_version_keeps_published_telemetry_when_view_is_empty(self) -> None:
+        view = {column: "" for column in COLUMN_ORDER}
+        view.update({
+            "season": 2023,
+            "event_name": "Unknown",
+            "circuit": "Sakhir",
+            "session_type": "Day_1",
+            "driver": "SAI",
+            "driver_number": 55,
+            "lap_number": 1,
+            "lap_time": "1:35.000",
+            "lap_duration": 95.0,
+            "telemetry": "[]",
+        })
+        published = dict(view)
+        published["telemetry"] = '[{"t":0.0,"speed":200}]'
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "published.csv"
+            pd.DataFrame([published]).to_csv(existing, index=False)
+            out = Path(tmp) / "version"
+            stats = upload.write_streamed_kaggle_version(
+                [view],
+                out,
+                existing_csv=existing,
+            )
+            written = pd.read_csv(out / "all_laps.csv")
+            race = pd.read_csv(out / "2023_unknown.csv")
+            readme = (out / "README.md").read_text(encoding="utf-8")
+        self.assertEqual(stats["rows"], 1)
+        self.assertEqual(stats["kept_published_telemetry"], 1)
+        self.assertEqual(written.loc[0, "telemetry"], published["telemetry"])
+        self.assertEqual(len(race), 1)
+        self.assertIn("all_laps.csv", readme)
 
 
 if __name__ == "__main__":

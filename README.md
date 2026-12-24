@@ -9,7 +9,7 @@ Two ingest paths write into **separate** tables. They are never joined across so
 | Live (architecture v2) | During a session, then from F1's static archive after it | `laps_live`, `telemetry_live` | Home / residential host (livetiming blocks datacentres) |
 | FastF1 batch (failsafe) | Sessions that were not captured live | `laps`, `telemetry`, `sessions` | Cloud Run job `f1-telemetry-import` |
 
-`laps_for_export` takes a whole session from live if that session has live laps, otherwise from the FastF1 tables. A live lap time is never paired with batch telemetry.
+`laps_for_export` takes a whole session from live if that session has live laps, otherwise from the FastF1 tables. A live lap time is never paired with batch telemetry. The export views publish one row per lap and one telemetry sample per 0.5 s slot, so a repeated warehouse import is not written twice.
 
 ## Architecture v2
 
@@ -44,7 +44,7 @@ The token file is `~/.config/interval/f1-subscription-token` (mode 600). The wat
 
 ## Kaggle export
 
-`worker/pipeline/kaggle_upload.py` reads `laps_for_export`, merges with the current public CSV, and publishes `all_laps.csv` with usability metadata. The listing id is locked (`9485317`). Existing rows are not rewritten except when the same lap key is replaced by the view.
+`worker/pipeline/kaggle_upload.py` reads `laps_for_export`, merges with the current public CSV, and publishes `all_laps.csv` plus one CSV per race weekend, with usability metadata. The listing id is locked (`9485317`). Existing rows are not rewritten except when the same lap key is replaced by the view.
 
 ```bash
 python worker/pipeline/kaggle_upload.py
@@ -78,7 +78,7 @@ Worker tests (from `worker/pipeline`):
 ```bash
 python3 -m unittest test_live_laps.py test_live_telemetry.py test_live_archive.py \
   test_timing_state.py test_kaggle_merge.py test_kaggle_metadata.py \
-  test_f1_telemetry_import.py test_live_token.py test_live_watch.py
+  test_kaggle_upload.py test_f1_telemetry_import.py test_live_token.py test_live_watch.py
 ```
 
 ## Deploy

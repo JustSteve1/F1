@@ -22,9 +22,12 @@ Dataset: stevefza/f1-2026-bahrain-testing-day-2 (id 9485317)
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import shutil
+import sqlite3
+import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -34,9 +37,13 @@ from google.cloud import bigquery
 
 import kaggle_merge
 from kaggle_metadata import (
+    KAGGLE_COVER_NAME,
     KAGGLE_CSV_NAME,
     KAGGLE_DATASET_LEGACY,
+    KAGGLE_README_DEFAULT,
+    KAGGLE_README_NAME,
     build_dataset_metadata,
+    cover_image_path,
     dataset_handle_candidates,
     env_flag,
     is_kaggle_laps_csv,
@@ -207,7 +214,25 @@ def fetch_bq_laps(client: bigquery.Client) -> pd.DataFrame:
     query = f"SELECT {columns} FROM `{PROJECT}.{DATASET}.laps_for_export`"
     df = client.query(query).to_dataframe()
     print(f"  ✅  {len(df):,} laps fetched from BigQuery")
-    return df
+    return collapse_export_frame(df)
+
+
+def collapse_export_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop repeated lap keys before the CSV is written."""
+    if df is None or df.empty:
+        return df
+    key = ["season", "event_name", "session_type", "driver_number", "lap_number"]
+    if not set(key).issubset(df.columns):
+        return df
+    work = df.copy()
+    work["_telemetry_len"] = work["telemetry"].fillna("").astype(str).str.len() if "telemetry" in work.columns else 0
+    work = work.sort_values("_telemetry_len", kind="mergesort")
+    collapsed = work.drop_duplicates(key, keep="last").drop(columns="_telemetry_len")
+    dropped = len(df) - len(collapsed)
+    if dropped:
+        print(f"  Collapsed {dropped:,} duplicate lap row(s)")
+    columns = [column for column in kaggle_merge.KAGGLE_COLUMNS if column in collapsed.columns]
+    return collapsed[columns].reset_index(drop=True)
 
 
 def fetch_ready_kaggle_laps(client: bigquery.Client) -> pd.DataFrame:
@@ -429,6 +454,196 @@ def race_export_frames(df: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
     return frames
 
 
+def _csv_ready() -> None:
+    csv.field_size_limit(sys.maxsize)
+
+
+def _row_from_bq(row) -> dict:
+    return {column: row.get(column) for column in kaggle_merge.KAGGLE_COLUMNS}
+
+
+def iter_export_rows(client: bigquery.Client):
+    """Stream export rows in lap-key order so the CSV can be written without a full frame."""
+    columns = ", ".join(kaggle_merge.KAGGLE_COLUMNS)
+    query = f"""
+        SELECT {columns}
+        FROM `{PROJECT}.{DATASET}.laps_for_export`
+        ORDER BY season, event_name, session_type, driver_number, lap_number
+    """
+    print("  Streaming BigQuery laps_for_export…")
+    for row in client.query(query).result(page_size=200):
+        yield _row_from_bq(row)
+
+
+def _telemetry_text(value) -> str:
+    if value is None:
+        return "[]"
+    text = str(value)
+    return text if text else "[]"
+
+
+def _has_telemetry(value) -> bool:
+    return _telemetry_text(value) not in {"[]", ""}
+
+
+def write_sidecar_files(dest: Path, race_files: list[str], existing_card: dict | None, live_handle: str | None) -> None:
+    (dest / KAGGLE_README_NAME).write_text(KAGGLE_README_DEFAULT, encoding="utf-8")
+    cover = cover_image_path()
+    if cover.is_file():
+        shutil.copyfile(cover, dest / KAGGLE_COVER_NAME)
+    metadata = build_dataset_metadata(
+        columns=list(kaggle_merge.KAGGLE_COLUMNS),
+        existing=existing_card,
+        live_handle=live_handle,
+        race_files=race_files,
+    )
+    write_metadata_file(dest / "dataset-metadata.json", metadata)
+
+
+def write_streamed_kaggle_version(
+    rows,
+    directory: str | Path,
+    *,
+    existing_card: dict | None = None,
+    live_handle: str | None = None,
+    existing_csv: str | Path | None = None,
+) -> dict:
+    """Write all_laps.csv and one CSV per race from an iterator of lap rows.
+
+    When an existing Kaggle CSV is supplied, a view row with empty telemetry
+    keeps the published telemetry for that lap, and laps that exist only on
+    Kaggle are appended.
+    """
+    _csv_ready()
+    dest = Path(directory)
+    dest.mkdir(parents=True, exist_ok=True)
+    published = _PublishedIndex(existing_csv) if existing_csv else None
+    columns = list(kaggle_merge.KAGGLE_COLUMNS)
+    race_handles: dict[str, tuple] = {}
+    seen: set[tuple] = set()
+    stats = {
+        "rows": 0,
+        "race_files": [],
+        "events_2026": set(),
+        "duplicate_lap_keys": 0,
+        "empty_telemetry": 0,
+        "kept_published_telemetry": 0,
+        "kept_kaggle_only": 0,
+    }
+
+    all_path = dest / KAGGLE_CSV_NAME
+    with all_path.open("w", encoding="utf-8", newline="") as all_file:
+        all_writer = csv.DictWriter(all_file, fieldnames=columns, extrasaction="ignore")
+        all_writer.writeheader()
+
+        def emit(row: dict) -> None:
+            key = kaggle_merge.lap_key(row)
+            if key in seen:
+                stats["duplicate_lap_keys"] += 1
+                return
+            seen.add(key)
+            out = {column: row.get(column) for column in columns}
+            out["telemetry"] = _telemetry_text(out.get("telemetry"))
+            if published is not None and not _has_telemetry(out["telemetry"]):
+                previous = published.get(key)
+                if previous and _has_telemetry(previous.get("telemetry")):
+                    out["telemetry"] = previous["telemetry"]
+                    stats["kept_published_telemetry"] += 1
+            if not _has_telemetry(out["telemetry"]):
+                stats["empty_telemetry"] += 1
+            all_writer.writerow(out)
+            season = out.get("season")
+            event = out.get("event_name")
+            if event is not None and str(event).strip():
+                name = race_csv_name(season, event)
+                if name not in race_handles:
+                    handle = (dest / name).open("w", encoding="utf-8", newline="")
+                    writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+                    writer.writeheader()
+                    race_handles[name] = (handle, writer)
+                    stats["race_files"].append(name)
+                race_handles[name][1].writerow(out)
+            if str(season) in {"2026", "2026.0"} and event:
+                stats["events_2026"].add(str(event))
+            stats["rows"] += 1
+
+        for row in rows:
+            emit(row)
+        if published is not None:
+            for previous in published.rows():
+                if kaggle_merge.lap_key(previous) not in seen:
+                    stats["kept_kaggle_only"] += 1
+                    emit(previous)
+            published.close()
+
+    for handle, _writer in race_handles.values():
+        handle.close()
+
+    stats["race_files"] = sorted(stats["race_files"])
+    stats["events_2026"] = sorted(stats["events_2026"])
+    write_sidecar_files(dest, stats["race_files"], existing_card, live_handle)
+    print(
+        f"  Wrote {stats['rows']:,} laps, {len(stats['race_files'])} race file(s), "
+        f"{stats['empty_telemetry']:,} empty telemetry"
+    )
+    return stats
+
+
+class _PublishedIndex:
+    """Disk index of the current public CSV, keyed by lap."""
+
+    def __init__(self, path: str | Path):
+        _csv_ready()
+        self._tmp = tempfile.NamedTemporaryFile(prefix="kaggle_pub_", suffix=".sqlite", delete=False)
+        self._tmp.close()
+        self._db = sqlite3.connect(self._tmp.name)
+        self._db.execute("CREATE TABLE laps (k TEXT PRIMARY KEY, row TEXT NOT NULL)")
+        source = Path(path)
+        if source.is_file():
+            with source.open(encoding="utf-8", newline="") as handle:
+                reader = csv.DictReader(handle)
+                batch = []
+                for row in reader:
+                    projected = {column: row.get(column) for column in kaggle_merge.KAGGLE_COLUMNS}
+                    batch.append((json.dumps(kaggle_merge.lap_key(projected)), json.dumps(projected)))
+                    if len(batch) >= 500:
+                        self._db.executemany("INSERT OR REPLACE INTO laps (k, row) VALUES (?, ?)", batch)
+                        batch.clear()
+                if batch:
+                    self._db.executemany("INSERT OR REPLACE INTO laps (k, row) VALUES (?, ?)", batch)
+            self._db.commit()
+
+    def get(self, key: tuple) -> dict | None:
+        found = self._db.execute("SELECT row FROM laps WHERE k = ?", (json.dumps(key),)).fetchone()
+        if not found:
+            return None
+        return json.loads(found[0])
+
+    def rows(self):
+        for (payload,) in self._db.execute("SELECT row FROM laps"):
+            yield json.loads(payload)
+
+    def close(self) -> None:
+        self._db.close()
+        Path(self._tmp.name).unlink(missing_ok=True)
+
+
+def streamed_quality_report(stats: dict) -> str:
+    lines = [
+        "===== KAGGLE EXPORT QUALITY =====",
+        f"rows: {stats['rows']}",
+        f"race files: {len(stats['race_files'])}",
+        f"2026 events: {len(stats['events_2026'])}",
+        f"duplicate lap keys skipped: {stats['duplicate_lap_keys']}",
+        f"empty telemetry: {stats['empty_telemetry']}",
+        f"kept published telemetry: {stats['kept_published_telemetry']}",
+        f"kept kaggle-only rows: {stats['kept_kaggle_only']}",
+        "kaggle upload: not run",
+        "===== END REPORT =====",
+    ]
+    return "\n".join(lines)
+
+
 def write_kaggle_version(
     df: pd.DataFrame,
     directory: str | Path,
@@ -443,10 +658,15 @@ def write_kaggle_version(
     """
     dest = Path(directory)
     dest.mkdir(parents=True, exist_ok=True)
+    df = collapse_export_frame(df)
     race_frames = race_export_frames(df)
     df.to_csv(dest / KAGGLE_CSV_NAME, index=False)
     for name, part in race_frames:
         part.to_csv(dest / name, index=False)
+    (dest / KAGGLE_README_NAME).write_text(KAGGLE_README_DEFAULT, encoding="utf-8")
+    cover = cover_image_path()
+    if cover.is_file():
+        shutil.copyfile(cover, dest / KAGGLE_COVER_NAME)
     metadata = build_dataset_metadata(
         columns=list(df.columns),
         existing=existing_card,
@@ -466,6 +686,15 @@ def export_quality_report(df: pd.DataFrame) -> str:
         lines.append("===== END REPORT =====")
         return "\n".join(lines)
     lines.append(f"rows: {len(df)}")
+    race_rows = sum(len(part) for _, part in race_export_frames(df))
+    lines.append(f"race file rows: {race_rows}")
+    if {"season", "event_name"}.issubset(df.columns):
+        events_2026 = sorted({
+            str(value)
+            for value in df.loc[df["season"].astype(str).isin(["2026", "2026.0"]), "event_name"]
+            if str(value) not in {"", "nan", "None"}
+        })
+        lines.append(f"2026 events: {len(events_2026)}")
     lines.append(f"columns: {', '.join(df.columns)}")
     missing_cols = [column for column in kaggle_merge.KAGGLE_COLUMNS if column not in df.columns]
     lines.append(f"missing columns: {missing_cols or 'none'}")
@@ -531,6 +760,9 @@ def apply_kaggle_metadata(
             )
             metadata["licenses"] = [{"name": license_name}]
             write_metadata_file(os.path.join(tmp_dir, "dataset-metadata.json"), metadata)
+            cover = cover_image_path()
+            if cover.is_file():
+                shutil.copyfile(cover, os.path.join(tmp_dir, KAGGLE_COVER_NAME))
             print(f"  Updating dataset settings (license={license_name}, tags, provenance)…")
             try:
                 api.dataset_metadata_update(handle, tmp_dir)
@@ -617,11 +849,8 @@ def run_kaggle_upload(
     if prepare_dir:
         bq = bigquery.Client(project=PROJECT)
         print("── Prepare local version (no Kaggle upload)…")
-        view_df = fetch_bq_laps(bq)
-        if view_df.empty:
-            view_df = fetch_ready_kaggle_laps(bq)
-        write_kaggle_version(view_df, prepare_dir)
-        print(export_quality_report(view_df))
+        stats = write_streamed_kaggle_version(iter_export_rows(bq), prepare_dir)
+        print(streamed_quality_report(stats))
         print(f"  Wrote version folder: {prepare_dir}")
         return
 

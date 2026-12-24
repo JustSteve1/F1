@@ -52,6 +52,13 @@ class KaggleMergeTests(unittest.TestCase):
         combined = kaggle_merge.combine_kaggle_rows(existing, [_row(driver_number=1.0)])
         self.assertTrue(kaggle_merge.rows_unchanged(existing, combined))
 
+    def test_duplicate_view_laps_collapse_to_the_richer_telemetry(self) -> None:
+        thin = _row(telemetry="[]")
+        rich = _row(telemetry='[{"t":0.0,"speed":280},{"t":0.5,"speed":281}]')
+        combined = kaggle_merge.combine_kaggle_rows([], [thin, rich, thin])
+        self.assertEqual(len(combined), 1)
+        self.assertEqual(combined[0]["telemetry"], rich["telemetry"])
+
 
 if __name__ == "__main__":
     unittest.main()
