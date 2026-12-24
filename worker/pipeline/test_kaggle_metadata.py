@@ -36,7 +36,7 @@ class IsKaggleLapsCsvTests(unittest.TestCase):
         built = meta.build_dataset_metadata(race_files=[race])
         paths = [item["path"] for item in built["resources"]]
         names = [item["name"] for item in built["data"]]
-        self.assertEqual(paths, ["all_laps.csv", race])
+        self.assertEqual(paths, ["all_laps.csv", race, "README.md"])
         self.assertEqual(names, paths)
         self.assertEqual(
             built["resources"][1]["schema"]["fields"],
@@ -85,6 +85,9 @@ class MetadataBuilderTests(unittest.TestCase):
         self.assertEqual(field_names, [field["name"] for field in meta.COLUMN_FIELDS])
         self.assertGreaterEqual(len(built["subtitle"]), 20)
         self.assertLessEqual(len(built["subtitle"]), 80)
+        self.assertIn("race weekend", built["subtitle"])
+        self.assertIn("Singapore 2026 qualifying", built["description"])
+        self.assertEqual(built["image"], meta.KAGGLE_COVER_NAME)
 
     def test_schema_follows_actual_column_order(self) -> None:
         built = meta.build_dataset_metadata(columns=["telemetry", "season"])
@@ -99,8 +102,13 @@ class MetadataBuilderTests(unittest.TestCase):
         }
         built = meta.build_dataset_metadata(existing=existing)
         self.assertEqual(built["title"], "Keep this title")
-        self.assertEqual(built["subtitle"], existing["subtitle"])
-        self.assertEqual(built["description"], existing["description"])
+        self.assertEqual(built["subtitle"], meta.KAGGLE_SUBTITLE_DEFAULT)
+        self.assertEqual(built["description"], meta.KAGGLE_DESCRIPTION_DEFAULT)
+        self.assertNotEqual(built["description"], existing["description"])
+
+    def test_keeps_the_named_license_already_on_the_listing(self) -> None:
+        built = meta.build_dataset_metadata(existing={"licenses": [{"name": "CC-BY-SA-3.0"}]})
+        self.assertEqual(built["licenses"], [{"name": "CC-BY-SA-3.0"}])
 
     def test_short_subtitle_is_replaced(self) -> None:
         built = meta.build_dataset_metadata(existing={"subtitle": "too short"})

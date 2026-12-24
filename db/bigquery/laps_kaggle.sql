@@ -4,20 +4,45 @@
 -- laps_for_export  = one whole source per session: live when that session
 --                    has live laps, otherwise legacy.
 -- laps_kaggle is the same 13 columns as laps_for_export, for the uploader.
+--
+-- Warehouse tables can contain repeated imports. The views publish one lap
+-- per session, driver, and lap, and one telemetry sample per 0.5 s slot.
+-- Live laps still win for the whole session. Telemetry is never taken from
+-- the other source.
 
 CREATE TABLE IF NOT EXISTS `f1-data-library.f1_data_library_DS.telemetry_live`
 LIKE `f1-data-library.f1_data_library_DS.telemetry`;
 
 CREATE OR REPLACE VIEW `f1-data-library.f1_data_library_DS.laps_all_legacy` AS
 WITH sessions_dim AS (
-  SELECT DISTINCT session_key, event_name, circuit, session_type
+  SELECT session_key, event_name, circuit, session_type
   FROM `f1-data-library.f1_data_library_DS.sessions`
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY session_key
+    ORDER BY imported_at DESC
+  ) = 1
+),
+laps_dedup AS (
+  SELECT * EXCEPT (rn)
+  FROM (
+    SELECT
+      l.*,
+      ROW_NUMBER() OVER (
+        PARTITION BY
+          l.session_key,
+          SAFE_CAST(l.driver_number AS INT64),
+          SAFE_CAST(l.lap_number AS INT64)
+        ORDER BY l.imported_at DESC, l.lap_duration DESC
+      ) AS rn
+    FROM `f1-data-library.f1_data_library_DS.laps` AS l
+  )
+  WHERE rn = 1
 ),
 telemetry_json AS (
   SELECT
     session_key,
-    SAFE_CAST(driver_number AS INT64) AS driver_number,
-    SAFE_CAST(lap_number AS INT64) AS lap_number,
+    driver_number,
+    lap_number,
     TO_JSON_STRING(
       ARRAY_AGG(
         JSON_STRIP_NULLS(
@@ -37,8 +62,33 @@ telemetry_json AS (
         ORDER BY lap_time_sec
       )
     ) AS telemetry
-  FROM `f1-data-library.f1_data_library_DS.telemetry`
-  WHERE MOD(CAST(ROUND(lap_time_sec * 10) AS INT64), 5) = 0
+  FROM (
+    SELECT
+      session_key,
+      SAFE_CAST(driver_number AS INT64) AS driver_number,
+      SAFE_CAST(lap_number AS INT64) AS lap_number,
+      lap_time_sec,
+      speed,
+      throttle,
+      brake,
+      gear,
+      rpm,
+      drs,
+      x,
+      y,
+      z
+    FROM `f1-data-library.f1_data_library_DS.telemetry`
+    WHERE lap_time_sec IS NOT NULL
+      AND MOD(CAST(ROUND(lap_time_sec * 10) AS INT64), 5) = 0
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY
+        session_key,
+        SAFE_CAST(driver_number AS INT64),
+        SAFE_CAST(lap_number AS INT64),
+        CAST(ROUND(lap_time_sec * 10) AS INT64)
+      ORDER BY imported_at DESC
+    ) = 1
+  )
   GROUP BY session_key, driver_number, lap_number
 )
 SELECT
@@ -66,7 +116,7 @@ SELECT
   SAFE_CAST(l.stint_number AS INT64) AS stint_number,
   IFNULL(t.telemetry, '[]') AS telemetry,
   l.session_key AS session_key
-FROM `f1-data-library.f1_data_library_DS.laps` AS l
+FROM laps_dedup AS l
 JOIN sessions_dim AS s
   ON l.session_key = s.session_key
 LEFT JOIN telemetry_json AS t
@@ -81,14 +131,34 @@ WHERE SAFE_CAST(l.lap_number AS INT64) IS NOT NULL
 
 CREATE OR REPLACE VIEW `f1-data-library.f1_data_library_DS.laps_all_live` AS
 WITH sessions_dim AS (
-  SELECT DISTINCT session_key, event_name, circuit, session_type
+  SELECT session_key, event_name, circuit, session_type
   FROM `f1-data-library.f1_data_library_DS.sessions`
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY session_key
+    ORDER BY imported_at DESC
+  ) = 1
+),
+laps_dedup AS (
+  SELECT * EXCEPT (rn)
+  FROM (
+    SELECT
+      l.*,
+      ROW_NUMBER() OVER (
+        PARTITION BY
+          l.session_key,
+          SAFE_CAST(l.driver_number AS INT64),
+          SAFE_CAST(l.lap_number AS INT64)
+        ORDER BY l.imported_at DESC, l.lap_duration DESC
+      ) AS rn
+    FROM `f1-data-library.f1_data_library_DS.laps_live` AS l
+  )
+  WHERE rn = 1
 ),
 telemetry_json AS (
   SELECT
     session_key,
-    SAFE_CAST(driver_number AS INT64) AS driver_number,
-    SAFE_CAST(lap_number AS INT64) AS lap_number,
+    driver_number,
+    lap_number,
     TO_JSON_STRING(
       ARRAY_AGG(
         JSON_STRIP_NULLS(
@@ -108,7 +178,35 @@ telemetry_json AS (
         ORDER BY date, imported_at
       )
     ) AS telemetry
-  FROM `f1-data-library.f1_data_library_DS.telemetry_live`
+  FROM (
+    SELECT
+      session_key,
+      SAFE_CAST(driver_number AS INT64) AS driver_number,
+      SAFE_CAST(lap_number AS INT64) AS lap_number,
+      lap_time_sec,
+      speed,
+      throttle,
+      brake,
+      gear,
+      rpm,
+      drs,
+      x,
+      y,
+      z,
+      date,
+      imported_at
+    FROM `f1-data-library.f1_data_library_DS.telemetry_live`
+    WHERE lap_time_sec IS NOT NULL
+      AND MOD(CAST(ROUND(lap_time_sec * 10) AS INT64), 5) = 0
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY
+        session_key,
+        SAFE_CAST(driver_number AS INT64),
+        SAFE_CAST(lap_number AS INT64),
+        CAST(ROUND(lap_time_sec * 10) AS INT64)
+      ORDER BY imported_at DESC, date DESC
+    ) = 1
+  )
   GROUP BY session_key, driver_number, lap_number
 )
 SELECT
@@ -136,7 +234,7 @@ SELECT
   SAFE_CAST(l.stint_number AS INT64) AS stint_number,
   IFNULL(t.telemetry, '[]') AS telemetry,
   l.session_key AS session_key
-FROM `f1-data-library.f1_data_library_DS.laps_live` AS l
+FROM laps_dedup AS l
 LEFT JOIN sessions_dim AS s
   ON l.session_key = s.session_key
 LEFT JOIN telemetry_json AS t

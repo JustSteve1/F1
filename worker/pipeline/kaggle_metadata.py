@@ -15,6 +15,9 @@ from pathlib import Path
 from typing import Any, Iterable
 
 KAGGLE_CSV_NAME = "all_laps.csv"
+KAGGLE_README_NAME = "README.md"
+KAGGLE_COVER_NAME = "dataset-cover-image.png"
+KAGGLE_COVER_PATH = Path(__file__).resolve().parent / "assets" / KAGGLE_COVER_NAME
 KAGGLE_DATASET_DEFAULT = "stevefza/f1-2026-bahrain-testing-day-2"
 KAGGLE_DATASET_LEGACY = KAGGLE_DATASET_DEFAULT
 KAGGLE_DATASET_ID_DEFAULT = 9485317
@@ -37,7 +40,7 @@ KAGGLE_KEYWORDS_DEFAULT = (
 )
 KAGGLE_TITLE_DEFAULT = "Formula One (F1) - All Laps & Telemetry Dataset"
 KAGGLE_SUBTITLE_DEFAULT = (
-    "ML-ready lap level dataset - All drivers, cars, tracks & telemetry (2026)"
+    "2026 laps and 2 Hz telemetry, one file per race weekend"
 )
 KAGGLE_UPDATE_FREQUENCY = "weekly"
 KAGGLE_FILE_DESCRIPTION = (
@@ -53,18 +56,56 @@ KAGGLE_PROVENANCE = (
 )
 KAGGLE_DESCRIPTION_DEFAULT = (
     "# Formula One — all laps and telemetry\n\n"
-    "One row per lap for the live Formula One season, with a JSON `telemetry` "
-    "column of 2 Hz samples (speed, throttle, brake, gear, rpm, DRS, and XYZ).\n\n"
-    "## What's in the file\n"
-    "`all_laps.csv` is the stable export. Columns cover season, event, circuit, "
-    "session type (FP1–FP3, Q, SQ, Sprint, R, testing), driver, lap time, "
-    "compound, tyre age, stint, and the telemetry array.\n\n"
+    "One row per lap, with a JSON `telemetry` column of 2 Hz samples "
+    "(speed, throttle, brake, gear, rpm, DRS, and XYZ).\n\n"
+    "## Files\n"
+    "`all_laps.csv` is the season file. Each race weekend is also published "
+    "as its own CSV, named from the season and event, with the same columns. "
+    "The race files together contain the same laps as `all_laps.csv`.\n\n"
+    "Columns cover season, event, circuit, session type "
+    "(FP1–FP3, Q, SQ, Sprint, R, testing), driver, lap time, compound, "
+    "tyre age, stint, and the telemetry array.\n\n"
     "## How it is built\n"
     "Laps and telemetry come from FastF1 / official timing and OpenF1, cleaned "
-    "in BigQuery (`f1-data-library`). Telemetry is downsampled to 0.5 s / 2 Hz "
-    "for a usable public file size. Updated weekly when new sessions land.\n\n"
+    "in BigQuery (`f1-data-library`). A session captured live is exported from "
+    "that live capture. Telemetry is downsampled to 0.5 s / 2 Hz. "
+    "Updated weekly when new sessions land.\n\n"
+    "## Known gaps\n"
+    "Some laps have an empty telemetry array when the source feed had no "
+    "samples for that lap. Singapore 2026 qualifying is one of those sessions. "
+    "Empty arrays are kept so the lap itself is still in the file.\n\n"
     "This is not an official Formula 1 product."
 )
+KAGGLE_README_DEFAULT = (
+    "# Formula One all laps and telemetry\n\n"
+    "This dataset has one row per lap.\n\n"
+    "- `all_laps.csv` contains every lap in the dataset.\n"
+    "- Each other CSV is one season and race weekend, with the same columns.\n"
+    "- The race files together match `all_laps.csv`.\n\n"
+    "## Columns\n\n"
+    "- `season`: championship year\n"
+    "- `event_name`: event name\n"
+    "- `circuit`: circuit name\n"
+    "- `session_type`: FP1, FP2, FP3, Q, SQ, S, R, or a testing day\n"
+    "- `driver`: driver code\n"
+    "- `driver_number`: race number\n"
+    "- `lap_number`: lap index in that session\n"
+    "- `lap_time`: formatted lap time; `0:00.000` means no valid time\n"
+    "- `lap_duration`: lap time in seconds\n"
+    "- `compound`: tyre compound\n"
+    "- `tyre_age`: laps on the current tyre set\n"
+    "- `stint_number`: stint index\n"
+    "- `telemetry`: JSON array of 2 Hz samples. Each sample can include "
+    "`t`, `speed`, `throttle`, `brake`, `gear`, `rpm`, `drs`, `x`, `y`, and `z`.\n\n"
+    "## Gaps\n\n"
+    "A lap can have `telemetry` set to `[]` when no samples were stored for "
+    "that lap. Singapore 2026 qualifying is exported this way. The lap row "
+    "is kept.\n\n"
+    "## Source\n\n"
+    "FastF1, official timing, and OpenF1, cleaned in BigQuery. "
+    "This is not an official Formula 1 product.\n"
+)
+_NAMED_LICENSE_SKIP = {"", "other", "unknown"}
 COLUMN_FIELDS: list[dict[str, str]] = [
     {"name": "season", "description": "Championship year", "type": "Integer"},
     {"name": "event_name", "description": "Official or pipeline event name", "type": "String"},
@@ -205,9 +246,38 @@ def schema_fields_for_columns(columns: Iterable[str]) -> list[dict[str, str]]:
 
 def race_file_description(filename: str) -> str:
     return (
-        "One row per lap for this race. Same columns as all_laps.csv, "
+        "One row per lap for this race weekend. Same columns as all_laps.csv, "
         f"including the 2 Hz telemetry array. File: {filename}."
     )
+
+
+def cover_image_path() -> Path:
+    return KAGGLE_COVER_PATH
+
+
+def existing_license_name(existing: dict[str, Any] | None) -> str | None:
+    """Return a named license already on the listing, if the card has one."""
+    if not existing:
+        return None
+    candidates: list[Any] = [existing.get("licenses"), existing.get("licenseName"), existing.get("license")]
+    nested = existing.get("info")
+    if isinstance(nested, dict):
+        candidates.extend([nested.get("licenses"), nested.get("licenseName"), nested.get("license")])
+    for candidate in candidates:
+        name = None
+        if isinstance(candidate, str):
+            name = candidate
+        elif isinstance(candidate, list) and candidate:
+            first = candidate[0]
+            if isinstance(first, dict):
+                name = first.get("name")
+            elif isinstance(first, str):
+                name = first
+        elif isinstance(candidate, dict):
+            name = candidate.get("name")
+        if isinstance(name, str) and name.strip().lower() not in _NAMED_LICENSE_SKIP:
+            return name.strip()
+    return None
 
 
 def build_dataset_metadata(
@@ -222,9 +292,12 @@ def build_dataset_metadata(
     file_entries = [(KAGGLE_CSV_NAME, KAGGLE_FILE_DESCRIPTION)]
     for name in race_files or []:
         file_entries.append((name, race_file_description(name)))
-    subtitle = (existing.get("subtitle") or KAGGLE_SUBTITLE_DEFAULT).strip()
-    if not (20 <= len(subtitle) <= 80):
-        subtitle = KAGGLE_SUBTITLE_DEFAULT
+    readme_description = (
+        "How to use all_laps.csv and the per-weekend CSV files, "
+        "including columns, telemetry samples, and known gaps."
+    )
+    subtitle = KAGGLE_SUBTITLE_DEFAULT
+    license_name = existing_license_name(existing) or kaggle_license()
     # Version `id` must be the live listing. A new slug here without id_no
     # would create a second dataset and zero the stats.
     metadata: dict[str, Any] = {
@@ -232,7 +305,7 @@ def build_dataset_metadata(
         "id_no": require_existing_dataset_id(),
         "title": (existing.get("title") or KAGGLE_TITLE_DEFAULT).strip() or KAGGLE_TITLE_DEFAULT,
         "subtitle": subtitle,
-        "licenses": [{"name": kaggle_license()}],
+        "licenses": [{"name": license_name}],
         "keywords": kaggle_keywords(),
         "expectedUpdateFrequency": KAGGLE_UPDATE_FREQUENCY,
         "userSpecifiedSources": KAGGLE_PROVENANCE,
@@ -243,7 +316,8 @@ def build_dataset_metadata(
                 "schema": {"fields": fields},
             }
             for path, description in file_entries
-        ],
+        ]
+        + [{"path": KAGGLE_README_NAME, "description": readme_description}],
         "data": [
             {
                 "name": path,
@@ -251,18 +325,14 @@ def build_dataset_metadata(
                 "columns": fields,
             }
             for path, description in file_entries
-        ],
+        ]
+        + [{"name": KAGGLE_README_NAME, "description": readme_description}],
     }
-    description = existing.get("description")
-    if not (isinstance(description, str) and description.strip()):
-        # Downloaded Kaggle metadata nests fields under "info".
-        nested = existing.get("info")
-        if isinstance(nested, dict):
-            description = nested.get("description")
-    if isinstance(description, str) and description.strip():
-        metadata["description"] = description
-    else:
-        metadata["description"] = KAGGLE_DESCRIPTION_DEFAULT
+    # The public card has to describe the race files, so this publish
+    # replaces the previous all_laps-only description.
+    metadata["description"] = KAGGLE_DESCRIPTION_DEFAULT
+    if cover_image_path().is_file():
+        metadata["image"] = KAGGLE_COVER_NAME
     return metadata
 
 

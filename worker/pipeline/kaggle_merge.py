@@ -54,14 +54,35 @@ def _project(row: dict[str, Any]) -> dict[str, Any]:
     return {column: row.get(column) for column in KAGGLE_COLUMNS}
 
 
+def _telemetry_weight(row: dict[str, Any]) -> int:
+    telemetry = row.get("telemetry")
+    if telemetry is None:
+        return 0
+    return len(str(telemetry))
+
+
+def collapse_duplicate_laps(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep one row per lap. Prefer the copy with the longer telemetry array."""
+    chosen: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for row in rows:
+        projected = _project(row)
+        key = lap_key(projected)
+        current = chosen.get(key)
+        if current is None or _telemetry_weight(projected) >= _telemetry_weight(current):
+            chosen[key] = projected
+    return [chosen[key] for key in sorted(chosen)]
+
+
 def combine_kaggle_rows(
     existing: list[dict[str, Any]],
     view_rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """View rows win. Kaggle rows whose lap is not in the view are kept."""
-    view = [_project(row) for row in view_rows]
+    view = collapse_duplicate_laps(view_rows)
     view_keys = {lap_key(row) for row in view}
-    kept = [_project(row) for row in existing if lap_key(row) not in view_keys]
+    kept = collapse_duplicate_laps(
+        [row for row in existing if lap_key(row) not in view_keys]
+    )
     combined = kept + view
     combined.sort(key=lap_key)
     return combined
