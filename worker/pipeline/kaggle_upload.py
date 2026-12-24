@@ -29,6 +29,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -46,6 +47,7 @@ from kaggle_metadata import (
     cover_image_path,
     dataset_handle_candidates,
     env_flag,
+    existing_license_name,
     is_kaggle_laps_csv,
     kaggle_dataset,
     kaggle_license_candidates,
@@ -781,6 +783,42 @@ def combine_kaggle_frames(existing_df: pd.DataFrame, new_rows: pd.DataFrame) -> 
 
 # ── Step 6: Upload to Kaggle ──────────────────────────────────────────────────
 
+def wait_for_kaggle_version(api: KaggleApi, handle: str, expected_files: list[str] | None = None) -> None:
+    """Wait until the new version is ready and its files are listed.
+
+    A metadata update sent while Kaggle is still registering the version is
+    rejected with "The dataset doesn't contain a file named ...".
+    """
+    deadline = time.time() + 15 * 60
+    expected = set(expected_files or [])
+    while True:
+        status = api.dataset_status(handle)
+        if not isinstance(status, str):
+            return
+        ready = status.strip().lower() == "ready"
+        listed: set[str] = set()
+        if ready and expected:
+            token = None
+            while True:
+                page = api.dataset_list_files(handle, page_token=token, page_size=50)
+                for item in getattr(page, "dataset_files", None) or []:
+                    name = getattr(item, "name", None)
+                    if name:
+                        listed.add(name)
+                token = getattr(page, "next_page_token", None)
+                if not token:
+                    break
+        if ready and expected.issubset(listed):
+            return
+        if time.time() >= deadline:
+            missing = sorted(expected - listed)
+            raise RuntimeError(
+                f"Kaggle version for {handle} was not ready in time"
+                + (f"; missing files: {', '.join(missing)}" if missing else f" (status {status})")
+            )
+        time.sleep(5)
+
+
 def apply_kaggle_metadata(
     api: KaggleApi,
     handle: str,
@@ -792,8 +830,12 @@ def apply_kaggle_metadata(
     existing_card = fetch_existing_card_metadata(api, handle)
     last_error: Exception | None = None
     tmp_dir = tempfile.mkdtemp(prefix="kaggle_meta_")
+    license_names = kaggle_license_candidates()
+    live_license = existing_license_name(existing_card)
+    if live_license:
+        license_names = [live_license, *[name for name in license_names if name != live_license]]
     try:
-        for license_name in kaggle_license_candidates():
+        for license_name in license_names:
             metadata = build_dataset_metadata(
                 columns=columns,
                 existing=existing_card,
@@ -835,6 +877,11 @@ def upload_prepared_version(directory: str | Path, row_count: int, race_count: i
     notes = f"Auto-update: {row_count:,} laps as of {today} ({race_count} race files)"
     print(f"  Uploading → kaggle.com/datasets/{kaggle_dataset()} (handle {handle})…")
     api.dataset_create_version(str(directory), notes, quiet=False, convert_to_csv=False)
+    expected_files = sorted(
+        path.name for path in Path(directory).iterdir() if path.suffix.lower() in {".csv", ".md"}
+    )
+    print("  Waiting for the new version to finish registering…")
+    wait_for_kaggle_version(api, handle, expected_files)
     print("  Updating dataset settings (license, tags, provenance)…")
     try:
         api.dataset_metadata_update(handle, str(directory))
@@ -883,6 +930,11 @@ def upload_to_kaggle(combined_df: pd.DataFrame, api: KaggleApi | None = None):
         notes = f"Auto-update: {len(combined_df):,} laps as of {today} ({race_count} race files)"
         print(f"  Uploading → kaggle.com/datasets/{metadata['id']} (handle {handle})…")
         api.dataset_create_version(tmp_dir, notes, quiet=False, convert_to_csv=False)
+        expected_files = sorted(
+            path.name for path in Path(tmp_dir).iterdir() if path.suffix.lower() in {".csv", ".md"}
+        )
+        print("  Waiting for the new version to finish registering…")
+        wait_for_kaggle_version(api, handle, expected_files)
 
         print("  Updating dataset settings (license, tags, provenance)…")
         try:
